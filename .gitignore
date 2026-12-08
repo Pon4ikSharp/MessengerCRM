@@ -20,3 +20,17 @@ app/
 *.zip
 .vscode/
 .idea/
+
+# Local runtime and private artifacts
+build/
+backups/
+runtime/
+browser/
+**/wwebjs-auth/
+**/wwebjs-cache/
+**/tdlib/
+**/api-token.txt
+**/engine-token.txt
+**/secrets.json
+**/telegram-check-paused.flag
+*.bundle
