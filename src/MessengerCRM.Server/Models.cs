@@ -1,4 +1,4 @@
-﻿namespace MessengerCRM.Server;
+namespace MessengerCRM.Server;
 
 public record LoginRequest(string Username, string Password);
 public record SetupRequest(string SetupCode, string Username, string Password);
@@ -15,7 +15,7 @@ public record TelegramQrStartRequest(string? Password);
 public record TelegramPasswordRequest(string Password);
 public record PhoneLookupRequest(string Phone);
 public record WhatsAppIncomingRequest(string Jid, string? Phone, string? MessageId, string Text, long? Timestamp);
-public record WhatsAppReadRequest(string Jid, string MessageId);
+public record WhatsAppReadRequest(string Jid, string MessageId, int? Ack = null);
 public record PresenceResult(string State, string? Detail = null);
 public record MessageObservation(bool Found, bool Read, string? ReplyText = null);
 public record ContactCreateRequest(string Name, string Phone, string? Notes);

@@ -1,37 +1,18 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="uk">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>MessengerCRM</title>
-  <link rel="stylesheet" href="style.css?v=20261011-2" />
+  <link rel="stylesheet" href="style.css?v=portable-5" />
 </head>
 <body>
-  <div id="loginView" class="center-screen">
-    <div class="login-card">
-      <div class="brand">MessengerCRM</div>
-      <h1>Вхід</h1>
-      <p class="muted">Серверна панель Telegram + WhatsApp</p>
-      <div id="setupCodeWrap" class="hidden">
-        <label>Код первинного налаштування</label>
-        <input id="setupCode" autocomplete="off" />
-      </div>
-      <label>Логін</label>
-      <input id="loginUser" autocomplete="username" value="admin" />
-      <label>Пароль</label>
-      <input id="loginPass" type="password" autocomplete="current-password" />
-      <button id="loginBtn" class="primary wide">Увійти</button>
-      <div id="loginError" class="error"></div>
-    </div>
-  </div>
-
-  <div id="appView" class="hidden">
+  <div id="appView">
     <header class="topbar">
-      <div><div class="brand small">MessengerCRM</div><div class="muted">Серверна панель</div></div>
+      <div><div class="brand small">MessengerCRM</div><div class="muted">Portable · локальна версія</div></div>
       <div class="top-actions">
+        <button id="reconcileBtn">Звірити статуси WhatsApp</button>
         <button id="refreshBtn">Оновити</button>
-        <button id="passwordBtn">Змінити пароль</button>
-        <button id="logoutBtn">Вийти</button>
       </div>
     </header>
 
@@ -69,6 +50,7 @@
             <input id="searchBox" placeholder="Пошук…" />
             <input id="excelFile" type="file" accept=".xlsx,.xlsm" class="file-input" />
             <button id="importBtn">Імпорт Excel</button>
+            <button id="checkTelegramBtn">Перевірити Telegram</button>
             <button id="checkChannelsBtn">Перевірити WhatsApp</button>
             <button id="selectVisibleBtn">Вибрати всіх</button>
             <button id="clearSelectionBtn">Зняти вибір</button>
@@ -79,18 +61,18 @@
           </div>
         </div>
         <div class="channel-legend" aria-label="Пояснення статусів">
-          <div class="legend-group"><strong>Telegram:</strong>
-            <span><i class="channel-mark idle">—</i> ще не відправляли</span>
-            <span><i class="channel-mark sent">✓</i> відправлено</span>
-            <span><i class="channel-mark read">✓</i> прочитано</span>
-            <span><i class="channel-mark failed">×</i> не відправлено</span>
-          </div>
-          <div class="legend-group"><strong>WhatsApp:</strong>
-            <span><i class="channel-mark available">+</i> акаунт є</span>
-            <span><i class="channel-mark absent">−</i> акаунта немає</span>
-            <span><i class="channel-mark sent">✓</i> відправлено</span>
-            <span><i class="channel-mark read">✓</i> прочитано</span>
-          </div>
+          <div id="tgCheckResult" class="muted" role="status" aria-live="polite" style="margin-bottom:8px">Telegram: перевірка погоджених тестових контактів. Збережені результати використовуються повторно.</div>
+          <div class="legend-group"><strong>Telegram / WhatsApp:</strong>
+<span><i class="channel-mark available">+</i> доступний</span>
+<span><i class="channel-mark sent">✓</i> надіслано / доставлено</span>
+<span><i class="channel-mark read">✓</i> прочитано</span>
+<span><i class="channel-mark replied">✓</i> отримано відповідь</span>
+<span><i class="channel-mark tg-warning">−</i> Premium</span>
+<span><i class="channel-mark tg-warning">★</i> Stars</span>
+<span><i class="channel-mark absent">−</i> недоступний</span>
+<span><i class="channel-mark idle">?</i> не перевірено / невідомо</span>
+<span><i class="channel-mark failed">×</i> помилка</span>
+</div>
         </div>
         <div class="table-wrap">
           <table>
@@ -110,7 +92,7 @@
         </div>
         <textarea id="messageText" rows="5" placeholder="Добрий день, {Name}. ..."></textarea>
         <div class="send-footer">
-          <div class="muted">Шаблон <b>{Name}</b> автоматично підставить ім'я контакту.</div>
+          <div class="muted">Шаблон <b>{Name}</b> автоматично підставить ім'я контакту. <span id="messageLength" aria-live="polite">0 символів</span></div>
           <button id="sendBtn" class="primary">Поставити в чергу</button>
         </div>
       </section>
@@ -141,6 +123,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="app.js?v=20261011-2"></script>
+  <script src="app.js?v=portable-11"></script>
 </body>
 </html>

@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Net.Http.Json;
 using System.Text.Json;
 
@@ -11,7 +11,11 @@ public sealed class WhatsAppService : IAsyncDisposable
     private readonly SemaphoreSlim _startGate = new(1, 1);
     private Process? _engineProcess;
 
-    public WhatsAppService(ILogger<WhatsAppService> log) => _log = log;
+    public WhatsAppService(ILogger<WhatsAppService> log)
+    {
+        _log = log;
+        _http.DefaultRequestHeaders.Add("X-Engine-Token", File.ReadAllText(LocalPaths.Data("engine-token.txt")).Trim());
+    }
 
     public async Task<ChannelState> GetStateAsync(bool startIfNeeded = false)
     {
@@ -127,7 +131,30 @@ public sealed class WhatsAppService : IAsyncDisposable
         var root = doc.RootElement;
         return new WhatsAppSendResult(
             root.TryGetProperty("jid", out var j) ? j.GetString() ?? "" : "",
-            root.TryGetProperty("messageId", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString() : null);
+            root.TryGetProperty("messageId", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString() : null,
+            root.TryGetProperty("ack", out var a) && a.ValueKind == JsonValueKind.Number ? a.GetInt32() : null);
+    }
+
+    public async Task<WhatsAppSendResult> ReconcileAsync(string phone, string text, DateTime createdAtUtc)
+    {
+        using var r = await _http.PostAsJsonAsync("reconcile", new { phone = DatabaseService.NormalizePhone(phone), text, timestamp = new DateTimeOffset(createdAtUtc.ToUniversalTime()).ToUnixTimeSeconds() });
+        r.EnsureSuccessStatusCode();
+        using var doc = JsonDocument.Parse(await r.Content.ReadAsStringAsync());
+        var root = doc.RootElement;
+        return new WhatsAppSendResult(root.GetProperty("jid").GetString() ?? "",
+            root.TryGetProperty("messageId", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString() : null,
+            root.TryGetProperty("ack", out var a) && a.ValueKind == JsonValueKind.Number ? a.GetInt32() : null);
+    }
+
+    public async Task<(bool Found, int? Ack, string? Reply)> ObserveFirstReplyAsync(string phone, string messageId)
+    {
+        using var r = await _http.PostAsJsonAsync("observe", new { phone = DatabaseService.NormalizePhone(phone), messageId });
+        r.EnsureSuccessStatusCode();
+        using var doc = JsonDocument.Parse(await r.Content.ReadAsStringAsync());
+        var root = doc.RootElement;
+        return (root.TryGetProperty("found", out var f) && f.GetBoolean(),
+            root.TryGetProperty("ack", out var a) && a.ValueKind == JsonValueKind.Number ? a.GetInt32() : null,
+            root.TryGetProperty("replyText", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : null);
     }
 
     public Task<MessageObservation> ObserveMessageAsync(string phone, string text) => Task.FromResult(new MessageObservation(false, false));
@@ -147,12 +174,13 @@ public sealed class WhatsAppService : IAsyncDisposable
         try
         {
             if (await IsEngineAliveAsync()) return;
-            var exe = File.Exists(@"C:\Program Files\nodejs\node.exe") ? @"C:\Program Files\nodejs\node.exe" : "node";
+            var bundled = Path.Combine(LocalPaths.Root, "runtime", "node.exe");
+            var exe = File.Exists(bundled) ? bundled : "node";
             _engineProcess = Process.Start(new ProcessStartInfo
             {
                 FileName = exe,
-                Arguments = "\"C:\\MessengerCRMServer\\wa-engine\\server.mjs\"",
-                WorkingDirectory = @"C:\MessengerCRMServer\wa-engine",
+                Arguments = $"\"{Path.Combine(LocalPaths.Root, "wa-engine", "server.mjs")}\"",
+                WorkingDirectory = Path.Combine(LocalPaths.Root, "wa-engine"),
                 UseShellExecute = false,
                 CreateNoWindow = true
             });
@@ -186,4 +214,4 @@ public sealed class WhatsAppService : IAsyncDisposable
     }
 }
 
-public sealed record WhatsAppSendResult(string Jid, string? MessageId);
+public sealed record WhatsAppSendResult(string Jid, string? MessageId, int? Ack = null);

@@ -1,4 +1,4 @@
-﻿using ClosedXML.Excel;
+using ClosedXML.Excel;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Threading.RateLimiting;
@@ -10,35 +10,17 @@ using Microsoft.AspNetCore.RateLimiting;
 var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.UseUrls("http://127.0.0.1:18950");
 
-builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
-    .AddCookie(o =>
-    {
-        o.Cookie.Name = "mcrm.auth";
-        o.Cookie.HttpOnly = true;
-        o.Cookie.SameSite = SameSiteMode.Lax;
-        o.Cookie.SecurePolicy = CookieSecurePolicy.Always;
-        o.ExpireTimeSpan = TimeSpan.FromDays(30);
-        o.SlidingExpiration = true;
-        o.Events.OnRedirectToLogin = c => { c.Response.StatusCode = 401; return Task.CompletedTask; };
-        o.Events.OnRedirectToAccessDenied = c => { c.Response.StatusCode = 403; return Task.CompletedTask; };
-    });
-builder.Services.AddAuthorization();
-builder.Services.AddRateLimiter(o => o.AddFixedWindowLimiter("login", x =>
-{
-    x.PermitLimit = 10;
-    x.Window = TimeSpan.FromMinutes(1);
-    x.QueueLimit = 0;
-    x.AutoReplenishment = true;
-}));
-
 builder.Services.AddSingleton<DatabaseService>();
 builder.Services.AddSingleton<SecretStore>();
 builder.Services.AddSingleton<AuthService>();
 builder.Services.AddSingleton<ExcelImportService>();
 builder.Services.AddSingleton<TelegramService>();
 builder.Services.AddSingleton<WhatsAppService>();
-builder.Services.AddHostedService<MessageWorker>();
-builder.Services.AddHostedService<MessengerWarmupService>();
+if (Environment.GetEnvironmentVariable("MESSENGERCRM_OFFLINE_TEST") != "1" && Environment.GetEnvironmentVariable("MESSENGERCRM_WA_CONNECT_TEST") != "1")
+{
+    builder.Services.AddHostedService<MessageWorker>();
+    builder.Services.AddHostedService<MessengerWarmupService>();
+}
 
 var app = builder.Build();
 var apiToken = EnsureApiToken();
@@ -53,11 +35,89 @@ app.Use(async (ctx, next) =>
     await next();
 });
 
+app.Use(async (ctx, next) =>
+{
+    var host = ctx.Request.Host;
+    if (!System.Net.IPAddress.IsLoopback(ctx.Connection.RemoteIpAddress ?? System.Net.IPAddress.None)
+        || host.Port != 18950
+        || !(host.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase)
+             || host.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)))
+    {
+        ctx.Response.StatusCode = 403;
+        return;
+    }
+
+    if (ctx.Request.Path.StartsWithSegments("/webapi"))
+    {
+        var origin = ctx.Request.Headers["Origin"].ToString();
+        var site = ctx.Request.Headers["Sec-Fetch-Site"].ToString();
+        var expectedOrigin = "http://" + host.Value;
+        var readOnly = HttpMethods.IsGet(ctx.Request.Method) || HttpMethods.IsHead(ctx.Request.Method);
+        if ((!string.IsNullOrEmpty(origin) && !origin.Equals(expectedOrigin, StringComparison.OrdinalIgnoreCase))
+            || (!string.IsNullOrEmpty(site) && site != "same-origin" && site != "none")
+            || (!readOnly && !origin.Equals(expectedOrigin, StringComparison.OrdinalIgnoreCase)))
+        {
+            ctx.Response.StatusCode = 403;
+            return;
+        }
+        ctx.Response.Headers["Cache-Control"] = "no-store";
+        if (Environment.GetEnvironmentVariable("MESSENGERCRM_WA_CONNECT_TEST") == "1")
+        {
+            if (ctx.Request.Path == "/webapi/status")
+            {
+                var wa = ctx.RequestServices.GetRequiredService<WhatsAppService>();
+                await ctx.Response.WriteAsJsonAsync(new
+                {
+                    telegram = Environment.GetEnvironmentVariable("MESSENGERCRM_TG_AUTH_TEST") == "1" ? (object)await ctx.RequestServices.GetRequiredService<TelegramService>().GetStateAsync() : new { connected = false, status = "Telegram disabled for test" },
+                    whatsapp = await wa.GetStateAsync()
+                });
+                return;
+            }
+            if ((ctx.Request.Path.StartsWithSegments("/webapi/telegram") && !(Environment.GetEnvironmentVariable("MESSENGERCRM_TG_AUTH_TEST") == "1" && (ctx.Request.Path == "/webapi/telegram/qr/start" || ctx.Request.Path == "/webapi/telegram/qr" || ctx.Request.Path == "/webapi/telegram/password" || ctx.Request.Path == "/webapi/telegram/config" || ctx.Request.Path == "/webapi/telegram/check-approved")))
+                || (ctx.Request.Path == "/webapi/contacts/check-channels" && !WaContactTestEnabled())
+                || (ctx.Request.Path == "/webapi/messages/bulk" && !WaContactTestEnabled()))
+            {
+                ctx.Response.StatusCode = 403;
+                return;
+            }
+        }
+        if (Environment.GetEnvironmentVariable("MESSENGERCRM_OFFLINE_TEST") == "1")
+        {
+            if (ctx.Request.Path == "/webapi/status")
+            {
+                await ctx.Response.WriteAsJsonAsync(new
+                {
+                    telegram = new { connected = false, status = "Offline preview" },
+                    whatsapp = new { connected = false, status = "Offline preview" }
+                });
+                return;
+            }
+            if (!readOnly || ctx.Request.Path.StartsWithSegments("/webapi/telegram")
+                || ctx.Request.Path.StartsWithSegments("/webapi/whatsapp"))
+            {
+                ctx.Response.StatusCode = 403;
+                return;
+            }
+        }
+    }
+    await next();
+});
+
+app.Use(async (ctx, next) =>
+{
+    if (Environment.GetEnvironmentVariable("MESSENGERCRM_WA_CONNECT_TEST") == "1"
+        && (ctx.Request.Path.StartsWithSegments("/api") || (ctx.Request.Path.StartsWithSegments("/internal") && !WaContactTestEnabled())))
+    {
+        ctx.Response.StatusCode = 403;
+        return;
+    }
+    await next();
+});
 app.UseDefaultFiles();
 app.UseStaticFiles();
-app.UseAuthentication();
-app.UseAuthorization();
-app.UseRateLimiter();
+
+
+
 
 // Ð¡Ñ‚Ð°Ñ€Ð¸Ð¹ Windows-ÐºÐ»Ñ–Ñ”Ð½Ñ‚ Ð¼Ð¾Ð¶Ðµ Ð¿Ñ€Ð¾Ð´Ð¾Ð²Ð¶ÑƒÐ²Ð°Ñ‚Ð¸ Ð¿Ñ€Ð°Ñ†ÑŽÐ²Ð°Ñ‚Ð¸ Ñ‡ÐµÑ€ÐµÐ· Ð¾ÐºÑ€ÐµÐ¼Ð¸Ð¹ API-ÐºÐ»ÑŽÑ‡.
 app.Use(async (context, next) =>
@@ -85,43 +145,7 @@ app.MapGet("/health", () => Results.Ok(new
 }));
 
 // ÐŸÐµÑ€Ð²Ð¸Ð½Ð½Ðµ ÑÑ‚Ð²Ð¾Ñ€ÐµÐ½Ð½Ñ Ð»Ð¾Ð³Ñ–Ð½Ð°/Ð¿Ð°Ñ€Ð¾Ð»Ñ Ð·Ð°Ñ…Ð¸Ñ‰ÐµÐ½Ðµ Ð¾Ð´Ð½Ð¾Ñ€Ð°Ð·Ð¾Ð²Ð¸Ð¼ setup-code.
-app.MapGet("/webapi/setup/status", (AuthService auth) => Results.Ok(new { configured = auth.IsConfigured }))
-    .AllowAnonymous();
-app.MapPost("/webapi/setup", (SetupRequest request, AuthService auth) =>
-{
-    auth.Setup(request.SetupCode, request.Username, request.Password);
-    return Results.Ok(new { ok = true });
-}).AllowAnonymous().RequireRateLimiting("login");
-
-app.MapPost("/webapi/login", async (LoginRequest request, AuthService auth, HttpContext http) =>
-{
-    if (!auth.IsConfigured)
-        return Results.Conflict(new { error = "Ð¡Ð¿Ð¾Ñ‡Ð°Ñ‚ÐºÑƒ ÑÑ‚Ð²Ð¾Ñ€Ñ–Ñ‚ÑŒ Ð»Ð¾Ð³Ñ–Ð½ Ñ– Ð¿Ð°Ñ€Ð¾Ð»ÑŒ." });
-    if (!auth.Validate(request.Username, request.Password))
-        return Results.Unauthorized();
-
-    var claims = new[] { new Claim(ClaimTypes.Name, request.Username.Trim()) };
-    var identity = new ClaimsIdentity(claims, CookieAuthenticationDefaults.AuthenticationScheme);
-    await http.SignInAsync(
-        CookieAuthenticationDefaults.AuthenticationScheme,
-        new ClaimsPrincipal(identity),
-        new AuthenticationProperties { IsPersistent = true, ExpiresUtc = DateTimeOffset.UtcNow.AddDays(30) });
-    return Results.Ok(new { ok = true, user = request.Username.Trim() });
-}).AllowAnonymous().RequireRateLimiting("login");
-
-var web = app.MapGroup("/webapi").RequireAuthorization();
-
-web.MapGet("/me", (HttpContext c) => Results.Ok(new { user = c.User.Identity?.Name ?? "" }));
-web.MapPost("/logout", async (HttpContext c) =>
-{
-    await c.SignOutAsync();
-    return Results.Ok(new { ok = true });
-});
-web.MapPost("/password", (ChangePasswordRequest r, AuthService auth, HttpContext c) =>
-{
-    auth.ChangePassword(c.User.Identity?.Name ?? "", r.CurrentPassword, r.NewPassword);
-    return Results.Ok(new { ok = true });
-});
+var web = app.MapGroup("/webapi");
 
 web.MapGet("/status", async (TelegramService tg, WhatsAppService wa) => Results.Ok(new
 {
@@ -129,6 +153,47 @@ web.MapGet("/status", async (TelegramService tg, WhatsAppService wa) => Results.
     whatsapp = await wa.GetStateAsync()
 }));
 
+var telegramCheckGate = new SemaphoreSlim(1, 1);
+web.MapPost("/telegram/check-approved", async (ContactCheckRequest r, DatabaseService db, TelegramService tg) =>
+{
+    if (!WaContactTestEnabled() || Environment.GetEnvironmentVariable("MESSENGERCRM_TG_AUTH_TEST") != "1")
+        return Results.BadRequest(new { error = "Approved contact test required." });
+    if (!(await tg.GetStateAsync()).Connected) return Results.BadRequest(new { error = "Connect Telegram first." });
+    var ids = (r.ContactIds ?? Array.Empty<int>()).Distinct().ToArray();
+    if (!await telegramCheckGate.WaitAsync(0))
+        return Results.BadRequest(new { error = "Telegram verification is already running." });
+    try
+    {
+        var contacts = db.GetContactsByIds(ids);
+        if (ids.Length == 0 || ids.Length > 4 || contacts.Count != ids.Length ||
+            contacts.Any(c => c.IsArchived || !WaTestPhoneAllowed(c.Phone)))
+            return Results.BadRequest(new { error = "Select only the agreed test contacts." });
+        var count = 0;
+        var cached = 0;
+        var stopped = false;
+        foreach (var c in contacts)
+        {
+            if (c.TelegramState is "yes" or "premium" or "paid" or "hidden" or "no") { cached++; continue; }
+            if (c.TelegramState is "limited" or "error") { stopped = true; break; }
+            var result = await tg.CheckTestContactAsync(c.Phone);
+            db.UpdateTelegramChannelState(c.Id, result.State, long.TryParse(result.Detail, out var uid) ? uid : null);
+            count++;
+            if (result.State is "limited" or "error") { stopped = true; break; }
+        }
+        return Results.Ok(new { checkedCount = count, cached, stopped });
+    }
+    finally { telegramCheckGate.Release(); }
+});
+web.MapGet("/telegram/config", (TelegramService tg) =>
+{
+    var c = tg.GetPublicConfig();
+    return Results.Ok(new { configured = c.ApiId > 0 && c.HasApiHash });
+});
+web.MapPost("/telegram/config", async (TelegramConfigRequest request, TelegramService tg) =>
+{
+    try { await tg.ConfigureAsync(request); return Results.Ok(new { saved = true }); }
+    catch (Exception ex) { return Results.BadRequest(new { error = ex.Message }); }
+});
 web.MapPost("/telegram/qr/start", async (TelegramQrStartRequest request, TelegramService tg) =>
     Results.Ok(await tg.StartQrLoginAsync(request.Password)));
 web.MapGet("/telegram/qr", (TelegramService tg) =>
@@ -147,6 +212,8 @@ web.MapPost("/contacts/check-channels", async (ContactCheckRequest r, DatabaseSe
     var ids = (r.ContactIds ?? Array.Empty<int>()).Distinct().Where(x => x > 0).Take(25).ToArray();
     if (ids.Length == 0) return Results.BadRequest(new { error = "Не вибрано контакти." });
     var contacts = db.GetContactsByIds(ids);
+    if (WaContactTestEnabled() && (contacts.Count > 4 || contacts.Count != ids.Length || contacts.Any(c => !WaTestPhoneAllowed(c.Phone))))
+        return Results.BadRequest(new { error = "Only the four agreed test contacts are allowed." });
 
     var waYes = 0; var waNo = 0; var waUnknown = 0;
     foreach (var c in contacts)
@@ -156,7 +223,7 @@ web.MapPost("/contacts/check-channels", async (ContactCheckRequest r, DatabaseSe
         if (waResult.State == "yes")
         {
             waYes++;
-            try { await wa.SaveContactAsync(c.Phone, c.Name); } catch { }
+            if (!WaContactTestEnabled()) { try { await wa.SaveContactAsync(c.Phone, c.Name); } catch { } }
         }
         else if (waResult.State == "no") waNo++;
         else waUnknown++;
@@ -216,7 +283,8 @@ web.MapPost("/contacts/import", async (HttpRequest request, ExcelImportService i
     }
 });
 
-web.MapPost("/messages/bulk", (BulkSendRequest r, DatabaseService db) =>
+var approvedSendGate = new SemaphoreSlim(1, 1);
+web.MapPost("/messages/bulk", async (BulkSendRequest r, DatabaseService db, WhatsAppService wa, TelegramService tg) =>
 {
     var channel = (r.Channel ?? "").Trim().ToLowerInvariant();
     if (channel is not ("telegram" or "whatsapp"))
@@ -229,6 +297,85 @@ web.MapPost("/messages/bulk", (BulkSendRequest r, DatabaseService db) =>
         return Results.BadRequest(new { error = "Ð—Ð° Ð¾Ð´Ð¸Ð½ Ð·Ð°Ð¿ÑƒÑÐº Ð¼Ð¾Ð¶Ð½Ð° Ð¿Ð¾ÑÑ‚Ð°Ð²Ð¸Ñ‚Ð¸ Ð² Ñ‡ÐµÑ€Ð³Ñƒ Ð´Ð¾ 1000 ÐºÐ¾Ð½Ñ‚Ð°ÐºÑ‚Ñ–Ð²." });
 
     var contacts = db.GetContactsByIds(r.ContactIds);
+    if (WaContactTestEnabled() && channel == "telegram")
+    {
+        if (Environment.GetEnvironmentVariable("MESSENGERCRM_TG_AUTH_TEST") != "1" ||
+            contacts.Count != r.ContactIds.Length || contacts.Any(c => !WaTestPhoneAllowed(c.Phone) || c.TelegramState != "yes" || c.TelegramUserId is null or <= 0 || c.IsArchived))
+            return Results.BadRequest(new { error = "Select only approved and confirmed Telegram test contacts." });
+        if (!(await tg.GetStateAsync()).Connected)
+            return Results.BadRequest(new { error = "Telegram is not connected." });
+        if (File.Exists(LocalPaths.Data("telegram-check-paused.flag")))
+            return Results.BadRequest(new { error = "Telegram operations are paused." });
+        if (contacts.Any(c => r.Text.Replace("{Name}", c.Name, StringComparison.OrdinalIgnoreCase).Length > 4096))
+            return Results.BadRequest(new { error = "Telegram: message exceeds 4096 UTF-16 units after name substitution. Shorten it; text will not be truncated." });
+        if (!await approvedSendGate.WaitAsync(0))
+            return Results.BadRequest(new { error = "Telegram send already running." });
+        try
+        {
+            var sentCount = 0;
+            var unconfirmed = 0;
+            var saved = 0;
+            foreach (var c in contacts)
+            {
+                if (File.Exists(LocalPaths.Data("telegram-check-paused.flag"))) break;
+                var text = r.Text.Replace("{Name}", c.Name, StringComparison.OrdinalIgnoreCase);
+                var id = db.Enqueue(new SendMessageRequest(c.Name, c.Phone, channel, text));
+                db.MarkProcessing(id);
+                try
+                {
+                    var result = await tg.SendApprovedTestAsync(c, text, id);
+                    if (!result.Confirmed) { unconfirmed++; break; }
+                    sentCount++;
+                    if (result.ContactSaved) saved++;
+                    else break;
+                }
+                catch (Exception)
+                {
+                    db.MarkUnconfirmed(id, "Telegram send outcome uncertain. Check manually before retrying.");
+                    unconfirmed++;
+                    break;
+                }
+            }
+            return Results.Ok(new { queued = 0, sent = sentCount, unconfirmed, saved, skipped = contacts.Count - sentCount - unconfirmed });
+        }
+        finally { approvedSendGate.Release(); }
+    }
+    if (WaContactTestEnabled())
+    {
+        if (channel != "whatsapp" || contacts.Count != r.ContactIds.Length || contacts.Any(c => !WaTestPhoneAllowed(c.Phone) || c.WhatsAppState != "yes" || c.IsArchived))
+            return Results.BadRequest(new { error = "Select only approved and confirmed WhatsApp test contacts." });
+        if (!(await wa.GetStateAsync()).Connected)
+            return Results.BadRequest(new { error = "WhatsApp is not connected." });
+        var sentCount = 0;
+        var unconfirmed = 0;
+        foreach (var c in contacts)
+        {
+            var text = r.Text.Replace("{Name}", c.Name, StringComparison.OrdinalIgnoreCase);
+            var id = db.Enqueue(new SendMessageRequest(c.Name, c.Phone, channel, text));
+            db.MarkProcessing(id);
+            try
+            {
+                var sent = await wa.SendAsync(c.Phone, text, c.WhatsAppJid);
+                if (string.IsNullOrWhiteSpace(sent.MessageId))
+                {
+                    db.MarkUnconfirmed(id, "WhatsApp did not return a message ID. Verify manually; do not resend automatically.");
+                    unconfirmed++;
+                    continue;
+                }
+                db.MarkSentByKey(id, sent.Jid, sent.MessageId);
+                if (sent.Ack is int ack) db.MarkWhatsAppDelivery(sent.MessageId, ack);
+                db.MarkContactChannelConfirmed(c.Phone, channel);
+                sentCount++;
+            }
+            catch (Exception ex)
+            {
+                db.MarkUnconfirmed(id, "Check WhatsApp before retrying. " + ex.Message);
+                unconfirmed++;
+                break;
+            }
+        }
+        return Results.Ok(new { queued = 0, sent = sentCount, unconfirmed });
+    }
     var count = 0;
     foreach (var c in contacts)
     {
@@ -237,6 +384,58 @@ web.MapPost("/messages/bulk", (BulkSendRequest r, DatabaseService db) =>
         count++;
     }
     return Results.Ok(new { queued = count });
+});
+var replySyncGate = new SemaphoreSlim(1, 1);
+web.MapPost("/messages/observe-replies", async (DatabaseService db, WhatsAppService wa) =>
+{
+    if (!WaContactTestEnabled()) return Results.BadRequest(new { error = "Test mode required." });
+    if (!(await wa.GetStateAsync()).Connected) return Results.Ok(new { updated = 0, checkedCount = 0, errors = 0 });
+    if (!await replySyncGate.WaitAsync(0)) return Results.Ok(new { updated = 0, checkedCount = 0, errors = 0 });
+    try
+    {
+        var updated = 0;
+        var checkedCount = 0;
+        var errors = 0;
+        var rows = db.GetWhatsAppReconciliationRows()
+            .Where(m => WaTestPhoneAllowed(m.Phone))
+            .GroupBy(m => m.Phone).Select(g => g.First())
+            .Where(m => m.Status is "sent" or "delivered" or "read" && !string.IsNullOrWhiteSpace(m.ExternalMessageKey));
+        foreach (var m in rows)
+        {
+            try
+            {
+                var found = await wa.ObserveFirstReplyAsync(m.Phone, m.ExternalMessageKey!);
+                checkedCount++;
+                if (!found.Found) continue;
+                if (found.Ack is int ack) db.MarkWhatsAppDelivery(m.ExternalMessageKey!, ack);
+                if (!string.IsNullOrWhiteSpace(found.Reply) && db.MarkFirstWhatsAppReply(m.Id, found.Reply)) updated++;
+            }
+            catch { errors++; }
+        }
+        return Results.Ok(new { updated, checkedCount, errors });
+    }
+    finally { replySyncGate.Release(); }
+});
+web.MapPost("/messages/reconcile", async (DatabaseService db, WhatsAppService wa) =>
+{
+    if (!WaContactTestEnabled()) return Results.BadRequest(new { error = "Test mode required." });
+    if (!(await wa.GetStateAsync()).Connected) return Results.BadRequest(new { error = "WhatsApp not connected." });
+    var rows = db.GetWhatsAppReconciliationRows();
+    var used = rows.Where(m => !string.IsNullOrWhiteSpace(m.ExternalMessageKey)).Select(m => m.ExternalMessageKey!).ToHashSet();
+    var updated = 0;
+    foreach (var m in rows.Where(m => m.Channel == "whatsapp" && (m.Status == "unconfirmed" || (m.Status == "failed" && (m.Error ?? "").StartsWith("No message ID returned"))) && WaTestPhoneAllowed(m.Phone)))
+    {
+        try
+        {
+            var found = await wa.ReconcileAsync(m.Phone, m.Text, m.CreatedAtUtc);
+            if (string.IsNullOrWhiteSpace(found.MessageId) || !used.Add(found.MessageId)) continue;
+            db.MarkSentByKey(m.Id, found.Jid, found.MessageId);
+            if (found.Ack is int ack) db.MarkWhatsAppDelivery(found.MessageId, ack);
+            updated++;
+        }
+        catch { }
+    }
+    return Results.Ok(new { updated });
 });
 web.MapGet("/messages/recent", (int? limit, DatabaseService db) => Results.Ok(db.GetRecent(limit ?? 100)));
 web.MapGet("/messages/summary", (DatabaseService db) => Results.Ok(db.GetSummary()));
@@ -292,6 +491,7 @@ web.MapGet("/whatsapp/screenshot", async (WhatsAppService wa) =>
 app.MapPost("/internal/whatsapp/incoming", (WhatsAppIncomingRequest request, DatabaseService db, HttpContext http) =>
 {
     if (!EngineAuthorized(http, engineToken)) return Results.Unauthorized();
+    if (WaContactTestEnabled() && !WaTestPhoneAllowed(request.Phone)) return Results.Ok(new { ok = true });
     db.AddIncomingByKey("whatsapp", request.Jid ?? "", request.MessageId, request.Text ?? "", request.Phone);
     if (!string.IsNullOrWhiteSpace(request.Phone)) db.MarkContactChannelConfirmed(request.Phone, "whatsapp");
     return Results.Ok(new { ok = true });
@@ -300,7 +500,7 @@ app.MapPost("/internal/whatsapp/incoming", (WhatsAppIncomingRequest request, Dat
 app.MapPost("/internal/whatsapp/read", (WhatsAppReadRequest request, DatabaseService db, HttpContext http) =>
 {
     if (!EngineAuthorized(http, engineToken)) return Results.Unauthorized();
-    if (!string.IsNullOrWhiteSpace(request.MessageId)) db.MarkReadByExternalKey("whatsapp", request.MessageId);
+    if (!string.IsNullOrWhiteSpace(request.MessageId)) db.MarkWhatsAppDelivery(request.MessageId, request.Ack ?? 3);
     return Results.Ok(new { ok = true });
 }).AllowAnonymous();
 
@@ -350,6 +550,19 @@ app.Lifetime.ApplicationStarted.Register(() =>
 
 await app.RunAsync();
 
+static bool WaContactTestEnabled() =>
+    Environment.GetEnvironmentVariable("MESSENGERCRM_WA_CONNECT_TEST") == "1" &&
+    Environment.GetEnvironmentVariable("MESSENGERCRM_WA_CONTACT_TEST") == "1";
+
+static bool WaTestPhoneAllowed(string? phone)
+{
+    if (string.IsNullOrWhiteSpace(phone)) return false;
+    var digits = new string(phone.Where(char.IsDigit).ToArray());
+    return (Environment.GetEnvironmentVariable("MESSENGERCRM_WA_TEST_NUMBERS") ?? "")
+        .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        .Contains(digits, StringComparer.Ordinal);
+}
+
 static bool EngineAuthorized(HttpContext http, string token)
 {
     var supplied = http.Request.Headers["X-Engine-Token"].FirstOrDefault();
@@ -361,7 +574,7 @@ static bool EngineAuthorized(HttpContext http, string token)
 
 static string EnsureEngineToken()
 {
-    var path = @"C:\MessengerCRMServer\data\engine-token.txt";
+    var path = LocalPaths.Data("engine-token.txt");
     Directory.CreateDirectory(Path.GetDirectoryName(path)!);
     if (File.Exists(path))
     {
@@ -376,7 +589,7 @@ static string EnsureEngineToken()
 
 static string EnsureApiToken()
 {
-    var path = @"C:\MessengerCRMServer\data\api-token.txt";
+    var path = LocalPaths.Data("api-token.txt");
     Directory.CreateDirectory(Path.GetDirectoryName(path)!);
     if (File.Exists(path))
     {

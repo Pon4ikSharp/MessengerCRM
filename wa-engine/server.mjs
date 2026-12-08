@@ -1,14 +1,19 @@
 import express from 'express';
 import QRCode from 'qrcode';
 import fs from 'fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import wwebjs from 'whatsapp-web.js';
 
 const { Client, LocalAuth } = wwebjs;
 const PORT = 18952;
-const AUTH_DIR = 'C:\\MessengerCRMServer\\data\\wwebjs-auth';
-const TOKEN_PATH = 'C:\\MessengerCRMServer\\data\\engine-token.txt';
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const DATA = path.resolve(process.env.MESSENGERCRM_DATA || path.join(ROOT, 'data'));
+const AUTH_DIR = path.join(DATA, 'wwebjs-auth');
+const TOKEN_PATH = path.join(DATA, 'engine-token.txt');
 const CALLBACK_BASE = 'http://127.0.0.1:18950';
-const CHROME = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+const chromeCandidates = [process.env.MESSENGERCRM_CHROME, path.join(ROOT, 'browser', 'chrome.exe'), path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe')];
+const CHROME = chromeCandidates.find(p => p && fs.existsSync(p));
 
 fs.mkdirSync(AUTH_DIR, { recursive: true });
 const engineToken = fs.readFileSync(TOKEN_PATH, 'utf8').trim();
@@ -28,6 +33,10 @@ function jidToPhone(jid='') {
 }
 
 async function callback(pathName, payload) {
+  if (process.env.MESSENGERCRM_WA_CONNECT_TEST === '1') {
+    if (process.env.MESSENGERCRM_WA_CONTACT_TEST !== '1') return;
+    if (pathName.endsWith('/incoming')) return; // First replies are reconciled against the exact sent message.
+  }
   try {
     await fetch(CALLBACK_BASE + pathName, {
       method: 'POST',
@@ -128,10 +137,11 @@ function buildClient() {
   c.on('message_ack', async (msg, ack) => {
     try {
       // whatsapp-web.js: 3 = READ, 4 = PLAYED.
-      if (Number(ack) >= 3 && msg?.id?._serialized) {
+      if (msg?.fromMe && Number(ack) >= 2 && msg?.id?._serialized) {
         await callback('/internal/whatsapp/read', {
           jid: msg.to || msg.from || '',
-          messageId: msg.id._serialized
+          messageId: msg.id._serialized,
+          ack: Number(ack)
         });
       }
     } catch (e) {
@@ -176,8 +186,20 @@ async function ensureReady() {
   if (!connected || !client) throw new Error('WhatsApp is not connected');
 }
 
+function testPhoneAllowed(phone) {
+  return (process.env.MESSENGERCRM_WA_TEST_NUMBERS || '').split(',').filter(Boolean).includes(digitsOnly(phone));
+}
 const app = express();
 app.use(express.json({ limit: '1mb' }));
+app.use((req,res,next) => {
+  if (req.get('X-Engine-Token') !== engineToken) return res.sendStatus(401);
+  if (process.env.MESSENGERCRM_WA_CONNECT_TEST === '1' &&
+      !['/health','/status','/start','/qr.png'].includes(req.path)) {
+    if (process.env.MESSENGERCRM_WA_CONTACT_TEST !== '1' ||
+        !['/check','/send','/reconcile','/observe'].includes(req.path) || !testPhoneAllowed(req.body?.phone)) return res.sendStatus(403);
+  }
+  next();
+});
 
 app.get('/health', (req,res) => res.json({ ok: true, connected, qrReady: !!currentQr, initializing, error: lastError }));
 app.get('/status', (req,res) => res.json({ connected, qrReady: !!currentQr, initializing, error: lastError, account }));
@@ -240,6 +262,43 @@ app.post('/contact-info', async (req,res) => {
   } catch (e) { return res.status(500).json({ error: String(e?.message || e) }); }
 });
 
+async function recentExactOutgoing(jid, text, from, to) {
+  const chat = await client.getChatById(jid);
+  const messages = await chat.fetchMessages({ limit: 30, fromMe: true });
+  return messages.filter(m => m.fromMe && m.body === text &&
+    Number(m.timestamp) >= from && Number(m.timestamp) <= to && m.id?._serialized);
+}
+app.post('/observe', async (req,res) => {
+  try {
+    await ensureReady();
+    const id = await client.getNumberId(digitsOnly(req.body?.phone));
+    if (!id) return res.json({ found: false });
+    const jid = id._serialized || `${id.user}@${id.server}`;
+    const key = String(req.body?.messageId || '');
+    if (!key) return res.sendStatus(400);
+    const chat = await client.getChatById(jid);
+    const messages = await chat.fetchMessages({ limit: 30 });
+    const index = messages.findIndex(m => m.fromMe && m.id?._serialized === key);
+    if (index < 0) return res.json({ found: false });
+    const outgoing = messages[index];
+    const first = messages.slice(index+1).find(m => !m.fromMe && m.body?.trim());
+    return res.json({ found: true, ack: Number.isInteger(outgoing.ack) ? outgoing.ack : null,
+      replyText: first?.body || null });
+  } catch (e) { return res.status(500).json({ error: String(e?.message || e) }); }
+});
+app.post('/reconcile', async (req,res) => {
+  try {
+    await ensureReady();
+    const id = await client.getNumberId(digitsOnly(req.body?.phone));
+    if (!id) return res.json({ jid: '', messageId: null });
+    const jid = id._serialized || `${id.user}@${id.server}`;
+    const timestamp = Number(req.body?.timestamp);
+    if (!Number.isFinite(timestamp) || !req.body?.text) return res.sendStatus(400);
+    const matches = await recentExactOutgoing(jid, String(req.body.text), timestamp - 5, timestamp + 120);
+    const m = matches.length === 1 ? matches[0] : null;
+    return res.json({ jid, messageId: m?.id?._serialized || null, ack: Number.isInteger(m?.ack) ? m.ack : null });
+  } catch (e) { return res.status(500).json({ error: String(e?.message || e) }); }
+});
 app.post('/send', async (req,res) => {
   try {
     await ensureReady();
@@ -248,15 +307,40 @@ app.post('/send', async (req,res) => {
     const firstName = String(req.body?.firstName || '').trim();
     const lastName = String(req.body?.lastName || '').trim();
     if (!text.trim()) return res.status(400).json({ error: 'empty message' });
-    if (firstName) {
+    if (firstName && process.env.MESSENGERCRM_WA_CONTACT_TEST !== '1') {
       try { await client.saveOrEditAddressbookContact(digits, firstName, lastName, false); }
       catch (e) { console.warn('save contact before send failed', digits, e?.message || e); }
     }
     const id = await client.getNumberId(digits);
     if (!id) return res.status(404).json({ error: 'WhatsApp account not found for this phone' });
     const jid = id._serialized || `${id.user}@${id.server}`;
-    const sent = await client.sendMessage(jid, text);
-    return res.json({ jid, messageId: sent?.id?._serialized || null });
+    const started = Math.floor(Date.now()/1000);
+    let before = null;
+    try { before = new Set((await recentExactOutgoing(jid,text,started-120,started+1)).map(m=>m.id._serialized)); } catch {}
+    const created = new Map();
+    const onCreated = m => {
+      if (m?.fromMe && (m.to === jid || m.id?.remote === jid) && m.body === text &&
+          Number(m.timestamp) >= started-1 && m.id?._serialized) created.set(m.id._serialized,m);
+    };
+    let sent;
+    client.on('message_create', onCreated);
+    try {
+      sent = await client.sendMessage(jid, text, { waitUntilMsgSent: true });
+      if (!sent?.id?._serialized) await new Promise(resolve=>setTimeout(resolve,1000));
+      if (!sent?.id?._serialized && created.size === 1) sent = [...created.values()][0];
+    } finally { client.removeListener('message_create', onCreated); }
+    if (!sent?.id?._serialized && before !== null) {
+      for (let i=0;i<4;i++) {
+        await new Promise(resolve=>setTimeout(resolve,700));
+        try {
+          const matches = (await recentExactOutgoing(jid,text,started-1,Math.floor(Date.now()/1000)+1)).filter(m=>!before.has(m.id._serialized));
+          if (matches.length === 1) { sent=matches[0]; break; }
+          if (matches.length > 1) break;
+        } catch {}
+      }
+    }
+    const messageId = sent?.id?._serialized || null;
+    return res.json({ jid, messageId, ack: Number.isInteger(sent?.ack) ? sent.ack : null });
   } catch (e) {
     return res.status(500).json({ error: String(e?.message || e) });
   }

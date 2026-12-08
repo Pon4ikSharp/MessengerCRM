@@ -1,4 +1,4 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 using QRCoder;
 using TdLib;
 
@@ -6,7 +6,7 @@ namespace MessengerCRM.Server;
 
 public sealed class TelegramService : IAsyncDisposable
 {
-    private const string DatabaseDirectory = @"C:\MessengerCRMServer\data\tdlib";
+    private static readonly string DatabaseDirectory = LocalPaths.Data("tdlib");
     private readonly SecretStore _secrets;
     private readonly DatabaseService _db;
     private readonly ILogger<TelegramService> _log;
@@ -267,6 +267,83 @@ public sealed class TelegramService : IAsyncDisposable
         return one.TryGetValue(c.Id, out var result) ? result : new("unknown");
     }
 
+    private bool _testLookupPaused;
+    public async Task<PresenceResult> CheckTestContactAsync(string phone)
+    {
+        await EnsureReadyAsync();
+        await _operationGate.WaitAsync();
+        try
+        {
+            var pausePath = LocalPaths.Data("telegram-check-paused.flag");
+            if (_testLookupPaused || File.Exists(pausePath))
+                return new("limited", "Telegram verification paused; review account restrictions before resuming.");
+            var normalized = DatabaseService.NormalizePhone(phone);
+            if (!DatabaseService.IsPlausiblePhone(normalized))
+                return new("local_unknown", "Invalid phone number.");
+            PresenceResult Stop()
+            {
+                _testLookupPaused = true;
+                try { File.WriteAllText(pausePath, DateTime.UtcNow.ToString("O")); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                return new("limited", "Telegram returned a restriction or unexpected error; verification stopped.");
+            }
+            bool NotFound(TdException ex) =>
+                (ex.Message ?? "").Contains("404", StringComparison.OrdinalIgnoreCase) ||
+                (ex.Message ?? "").Contains("not found", StringComparison.OrdinalIgnoreCase);
+            long uid = 0;
+            try
+            {
+                var local = await _client!.ExecuteAsync(new TdApi.SearchUserByPhoneNumber
+                {
+                    PhoneNumber = normalized,
+                    OnlyLocal = true
+                });
+                uid = local.Id;
+            }
+            catch (TdException ex)
+            {
+                if (!NotFound(ex)) return Stop();
+            }
+            if (uid <= 0)
+            {
+                try
+                {
+                    var user = await _client!.ExecuteAsync(new TdApi.SearchUserByPhoneNumber
+                    {
+                        PhoneNumber = normalized,
+                        OnlyLocal = false
+                    });
+                    uid = user.Id;
+                }
+                catch (TdException ex)
+                {
+                    if (NotFound(ex)) return new("hidden", "Not found or inaccessible due to privacy.");
+                    return Stop();
+                }
+            }
+            if (uid <= 0) return new("hidden", "Not found or inaccessible due to privacy.");
+            try
+            {
+                var result = await _client!.ExecuteAsync(new TdApi.CanSendMessageToUser
+                {
+                    UserId = uid,
+                    OnlyLocal = false
+                });
+                return result.GetType().Name switch
+                {
+                    "CanSendMessageToUserResultOk" => new("yes", uid.ToString()),
+                    "CanSendMessageToUserResultUserRestrictsNewChats" => new("premium", uid.ToString()),
+                    "CanSendMessageToUserResultUserHasPaidMessages" => new("paid", uid.ToString()),
+                    "CanSendMessageToUserResultUserIsDeleted" => new("no"),
+                    _ => Stop()
+                };
+            }
+            catch (TdException) { return Stop(); }
+        }
+        finally { _operationGate.Release(); }
+    }
+
     public async Task<PresenceResult> SearchUserByPhoneAsync(string phone)
     {
         await EnsureReadyAsync();
@@ -307,6 +384,82 @@ public sealed class TelegramService : IAsyncDisposable
 
             return new PresenceResult("error", msg);
         }
+    }
+
+    public async Task<(bool Confirmed, bool ContactSaved)> SendApprovedTestAsync(ContactRow contact, string text, string rowId)
+    {
+        await EnsureReadyAsync();
+        await _operationGate.WaitAsync();
+        try
+        {
+            var pausePath = LocalPaths.Data("telegram-check-paused.flag");
+            if (_testLookupPaused || File.Exists(pausePath))
+                throw new InvalidOperationException("Telegram operations paused.");
+            if (contact.TelegramState != "yes" || contact.TelegramUserId is not long userId || userId <= 0)
+                throw new InvalidOperationException("Telegram contact not confirmed.");
+            var chat = await _client!.ExecuteAsync(new TdApi.CreatePrivateChat { UserId = userId, Force = false });
+            var sent = await _client.ExecuteAsync(new TdApi.SendMessage
+            {
+                ChatId = chat.Id,
+                InputMessageContent = new TdApi.InputMessageContent.InputMessageText
+                {
+                    Text = new TdApi.FormattedText { Text = text, Entities = Array.Empty<TdApi.TextEntity>() },
+                    ClearDraft = true
+                }
+            });
+            var finalId = sent.Id;
+            bool confirmed = sent.SendingState is null;
+            for (var i = 0; !confirmed && i < 100; i++)
+            {
+                if (_finalMessageIds.TryRemove((chat.Id, sent.Id), out var mapped))
+                {
+                    finalId = mapped;
+                    confirmed = true;
+                    break;
+                }
+                await Task.Delay(100);
+            }
+            if (!confirmed)
+            {
+                _db.MarkUnconfirmed(rowId, "Telegram did not confirm sending. Verify in the app before retrying.");
+                return (false, false);
+            }
+            _db.MarkSent(rowId, chat.Id, finalId);
+            _db.MarkContactChannelConfirmed(contact.Phone, "telegram");
+            try
+            {
+                var current = await _client.ExecuteAsync(new TdApi.GetChat { ChatId = chat.Id });
+                _db.MarkReadThrough("telegram", chat.Id, current.LastReadOutboxMessageId);
+                var (first, last) = SplitContactName(contact.Name);
+                await _client.ExecuteAsync(new TdApi.AddContact
+                {
+                    UserId = userId,
+                    Contact = new TdApi.ImportedContact
+                    {
+                        PhoneNumber = DatabaseService.NormalizePhone(contact.Phone),
+                        FirstName = first,
+                        LastName = last,
+                        Note = null
+                    },
+                    SharePhoneNumber = false
+                });
+                return (true, true);
+            }
+            catch (Exception)
+            {
+                // A confirmed message stays confirmed even if contact saving fails.
+                _testLookupPaused = true;
+                File.WriteAllText(pausePath, DateTime.UtcNow.ToString("O"));
+                return (true, false);
+            }
+        }
+        catch (Exception)
+        {
+            _testLookupPaused = true;
+            try { File.WriteAllText(LocalPaths.Data("telegram-check-paused.flag"), DateTime.UtcNow.ToString("O")); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            throw;
+        }
+        finally { _operationGate.Release(); }
     }
 
     public async Task<(long peerId, long messageId)> SendAsync(string phone, string text)

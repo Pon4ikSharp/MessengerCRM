@@ -6,7 +6,7 @@ namespace MessengerCRM.Server;
 
 public sealed class SecretStore
 {
-    private readonly string _path = @"C:\MessengerCRMServer\data\secrets.json";
+    private readonly string _path = LocalPaths.Data("secrets.json");
     private readonly object _gate = new();
 
     public void Set(string key, string value)

@@ -7,8 +7,8 @@ namespace MessengerCRM.Server;
 public sealed class AuthService
 {
     private const int Iterations = 150_000;
-    private readonly string _path = @"C:\MessengerCRMServer\data\auth.json";
-    private readonly string _setupCodePath = @"C:\MessengerCRMServer\data\setup-code.txt";
+    private readonly string _path = LocalPaths.Data("auth.json");
+    private readonly string _setupCodePath = LocalPaths.Data("setup-code.txt");
     private readonly object _gate = new();
 
     public bool IsConfigured => File.Exists(_path) && Load() is not null;

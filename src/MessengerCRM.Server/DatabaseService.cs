@@ -1,4 +1,4 @@
-﻿using Microsoft.Data.Sqlite;
+using Microsoft.Data.Sqlite;
 
 namespace MessengerCRM.Server;
 
@@ -8,7 +8,7 @@ public sealed class DatabaseService
 
     public DatabaseService()
     {
-        var dbPath = Path.Combine(@"C:\MessengerCRMServer\data", "server.db");
+        var dbPath = LocalPaths.Data("server.db");
         Directory.CreateDirectory(Path.GetDirectoryName(dbPath)!);
         _connectionString = $"Data Source={dbPath};Cache=Shared";
         Initialize();
@@ -180,7 +180,7 @@ ChannelsCheckedAtUtc=$now WHERE Id=$id";
         cmd.CommandText = @"UPDATE Contacts SET
 TelegramState=CASE WHEN $state='unknown' THEN TelegramState ELSE $state END,
 TelegramUserId=CASE
-  WHEN $state='yes' THEN COALESCE($uid,TelegramUserId)
+  WHEN $state IN ('yes','premium','paid') THEN COALESCE($uid,TelegramUserId)
   WHEN $state IN ('hidden','no') THEN NULL
   ELSE TelegramUserId END,
 ChannelsCheckedAtUtc=$now WHERE Id=$id";
@@ -240,7 +240,7 @@ ChannelsCheckedAtUtc=$now WHERE Id=$id";
         limit = Math.Clamp(limit, 1, 20);
         using var db = Open();
         using var cmd = db.CreateCommand();
-        cmd.CommandText = $@"SELECT * FROM Messages WHERE Direction='out' AND Channel=$channel AND Status IN ('sent','read') AND SentAtUtc IS NOT NULL ORDER BY SentAtUtc DESC LIMIT {limit}";
+        cmd.CommandText = $@"SELECT * FROM Messages WHERE Direction='out' AND Channel=$channel AND Status IN ('sent','delivered','read') AND SentAtUtc IS NOT NULL ORDER BY SentAtUtc DESC LIMIT {limit}";
         cmd.Parameters.AddWithValue("$channel", channel);
         using var reader = cmd.ExecuteReader();
         var result = new List<MessageRow>();
@@ -256,6 +256,19 @@ ChannelsCheckedAtUtc=$now WHERE Id=$id";
         cmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
         cmd.Parameters.AddWithValue("$id", id);
         cmd.ExecuteNonQuery();
+    }
+
+    public bool MarkFirstWhatsAppReply(string id, string replyText)
+    {
+        if (string.IsNullOrWhiteSpace(replyText)) return false;
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = @"UPDATE Messages SET Status='replied', RepliedAtUtc=COALESCE(RepliedAtUtc,$now), ReplyText=$reply
+WHERE Id=$id AND Channel='whatsapp' AND Direction='out' AND Status IN ('sent','delivered','read') AND ReplyText IS NULL";
+        cmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
+        cmd.Parameters.AddWithValue("$reply", replyText);
+        cmd.Parameters.AddWithValue("$id", id);
+        return cmd.ExecuteNonQuery() > 0;
     }
 
     public void MarkReplied(string id, string? replyText)
@@ -363,6 +376,30 @@ ChannelsCheckedAtUtc=$now WHERE Id=$id";
         cmd.ExecuteNonQuery();
     }
 
+    public void MarkWhatsAppDelivery(string messageKey, int ack)
+    {
+        if (ack < 2) return;
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = @"UPDATE Messages SET Status=CASE WHEN Status='replied' THEN Status WHEN $ack>=3 THEN 'read' WHEN Status='sent' THEN 'delivered' ELSE Status END,
+ReadAtUtc=CASE WHEN $ack>=3 THEN COALESCE(ReadAtUtc,$now) ELSE ReadAtUtc END
+WHERE Direction='out' AND Channel='whatsapp' AND ExternalMessageKey=$mid AND Status IN ('sent','delivered','read','replied')";
+        cmd.Parameters.AddWithValue("$ack", ack);
+        cmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
+        cmd.Parameters.AddWithValue("$mid", messageKey);
+        cmd.ExecuteNonQuery();
+    }
+
+    public void MarkUnconfirmed(string id, string error)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "UPDATE Messages SET Status='unconfirmed', Error=$error WHERE Id=$id";
+        cmd.Parameters.AddWithValue("$error", error);
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.ExecuteNonQuery();
+    }
+
     public void MarkReadByExternalKey(string channel, string messageKey)
     {
         using var db = Open();
@@ -381,7 +418,7 @@ WHERE Direction='out' AND Channel=$channel AND ExternalMessageKey=$mid AND Statu
         using var db = Open();
         using var cmd = db.CreateCommand();
         cmd.CommandText = @"UPDATE Messages SET Status='replied', RepliedAtUtc=COALESCE(RepliedAtUtc,$now), ReplyText=$reply
-WHERE Id=(SELECT Id FROM Messages WHERE Direction='out' AND Channel=$channel AND Status IN ('sent','read')
+WHERE Id=(SELECT Id FROM Messages WHERE Direction='out' AND Channel=$channel AND Status IN ('sent','delivered','read')
 AND (($peer<>'' AND ExternalPeerKey=$peer) OR ($phone<>'' AND Phone=$phone)) ORDER BY SentAtUtc DESC LIMIT 1)";
         cmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
         cmd.Parameters.AddWithValue("$reply", text);
@@ -428,12 +465,13 @@ WHERE Direction='out' AND Channel=$channel AND ExternalPeerId=$peer AND External
         using var db = Open();
         using var cmd = db.CreateCommand();
         cmd.CommandText = @"UPDATE Messages SET Status='replied', RepliedAtUtc=COALESCE(RepliedAtUtc,$now), ReplyText=$reply
-WHERE Id=(SELECT Id FROM Messages WHERE Direction='out' AND Channel=$channel AND ExternalPeerId=$peer
-AND Status IN ('sent','read') ORDER BY SentAtUtc DESC LIMIT 1)";
+WHERE Id=(SELECT Id FROM Messages WHERE Direction='out' AND Channel=$channel AND ExternalPeerId=$peer AND ExternalMessageId IS NOT NULL ORDER BY CreatedAtUtc DESC LIMIT 1)
+AND Status IN ('sent','delivered','read') AND ReplyText IS NULL AND ExternalMessageId < $incoming";
         cmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
         cmd.Parameters.AddWithValue("$reply", text);
         cmd.Parameters.AddWithValue("$channel", channel);
         cmd.Parameters.AddWithValue("$peer", peerId.Value);
+        cmd.Parameters.AddWithValue("$incoming", (object?)messageId ?? 0L);
         cmd.ExecuteNonQuery();
     }
 
@@ -481,6 +519,19 @@ WHERE Direction='out' AND Channel=$channel AND ExternalPeerId=$peer AND External
         cmd.Parameters.AddWithValue("$channel", channel);
         cmd.Parameters.AddWithValue("$peer", peerId);
         return cmd.ExecuteScalar() as string;
+    }
+
+    public IReadOnlyList<MessageRow> GetWhatsAppReconciliationRows()
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = @"SELECT * FROM Messages WHERE Direction='out' AND Channel='whatsapp'
+AND (Status='unconfirmed' OR (Status='failed' AND Error LIKE 'No message ID returned%') OR ExternalMessageKey IS NOT NULL)
+ORDER BY CreatedAtUtc DESC LIMIT 100";
+        using var reader = cmd.ExecuteReader();
+        var result = new List<MessageRow>();
+        while (reader.Read()) result.Add(ReadRow(reader));
+        return result;
     }
 
     public IReadOnlyList<MessageRow> GetRecent(int limit = 200)
@@ -534,7 +585,7 @@ SELECT ContactName,Phone,Status FROM ranked WHERE rn=1 ORDER BY ContactName COLL
         using var cmd = db.CreateCommand();
         cmd.CommandText = @"SELECT
 SUM(CASE WHEN Status='queued' THEN 1 ELSE 0 END),
-SUM(CASE WHEN Status='sent' THEN 1 ELSE 0 END),
+SUM(CASE WHEN Status IN ('sent','delivered') THEN 1 ELSE 0 END),
 SUM(CASE WHEN Status='read' THEN 1 ELSE 0 END),
 SUM(CASE WHEN Status='replied' THEN 1 ELSE 0 END),
 SUM(CASE WHEN Status='failed' THEN 1 ELSE 0 END),
